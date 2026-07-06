@@ -4,6 +4,7 @@ pragma solidity 0.8.26;
 import {Test} from "forge-std/Test.sol";
 import {Bounty0x} from "../src/Bounty0x.sol";
 import {ERC20Mock} from "@openzeppelin/contracts/mocks/token/ERC20Mock.sol";
+import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 
 contract Bounty0xTest is Test {
     Bounty0x b;
@@ -527,6 +528,21 @@ contract Bounty0xTest is Test {
         vm.expectRevert(abi.encodeWithSelector(Bounty0x.WrongStatus.selector, Bounty0x.BountyStatus.Open));
         vm.prank(arbiter);
         b.resolveDispute(bountyId, _ids(1));
+    }
+
+    function test_ResolveDispute_RevertsWhilePaused() public {
+        uint256 bountyId = _createEthBounty(singleWinner, 0);
+        _submit(bountyId, hunterA, 0);
+
+        _warpToStale(bountyId);
+        b.escalateStale(bountyId);
+
+        vm.prank(owner);
+        b.pause();
+
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        vm.prank(arbiter);
+        b.resolveDispute(bountyId, new uint256[](0));
     }
 
     // ---------------------------------------------------------------------

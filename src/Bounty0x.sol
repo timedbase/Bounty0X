@@ -8,15 +8,9 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 
 /// @title Bounty0x
-/// @notice Task-bounty marketplace: issuers fund bounties (in ETH or a whitelisted ERC20) and
-///         set a ranked prize split (e.g. 50%/35%/15%) at creation time. Hunters commit to a
-///         submission with only a hash while the bounty is open, then reveal the actual work
-///         after the deadline — so nobody can see and copy another hunter's submission before
-///         it's too late to resubmit. Once reveals are in, the issuer's act of ranking the
-///         winners pays them out immediately, in the same transaction. The only dispute path is
-///         a silent issuer: if the issuer never selects winners within a grace period after the
-///         submission deadline, anyone may escalate the bounty to the arbiter, who picks winners
-///         (or refunds the issuer) on the issuer's behalf so funds can never be stuck forever.
+/// @notice Task-bounty marketplace with commit-reveal submissions and ranked multi-winner
+///         payouts. Selecting winners pays them out immediately; an arbiter resolves bounties
+///         whose issuer never selects winners.
 contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
     using SafeERC20 for IERC20;
 
@@ -25,27 +19,27 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
     // ---------------------------------------------------------------------
 
     enum BountyStatus {
-        Open, // accepting submissions; issuer has not yet selected winners
+        Open,
         Disputed, // issuer missed the selection window; escalated to the arbiter
-        Released, // reward paid out to the winning hunters
-        Cancelled // reward returned to the issuer (self-cancel or arbiter ruling)
+        Released,
+        Cancelled
     }
 
     enum FeeState {
-        None, // no anti-spam fee was required for this submission
-        Held, // fee paid, awaiting a spam flag or a refund
-        Forfeited, // flagged as spam by the issuer; paid directly to the winners
-        Refunded // returned to the hunter
+        None,
+        Held,
+        Forfeited, // flagged as spam; paid to the winners instead of refunded
+        Refunded
     }
 
     struct Bounty {
         address issuer;
         address token; // address(0) == native ETH
-        uint128 rewardPool; // funds payable to winners (token units)
-        uint128 ethBonus; // forfeited submission fees (native ETH), split across winners on top of rewardPool
-        uint128 submissionFee; // wei required per submission; 0 disables the anti-spam fee entirely
-        uint64 submissionDeadline; // unix timestamp after which submissions close
-        uint64 winnerSelectedAt; // timestamp winners were recorded and paid out; informational, 0 until then
+        uint128 rewardPool;
+        uint128 ethBonus; // forfeited submission fees, split across winners on top of rewardPool
+        uint128 submissionFee; // 0 disables the anti-spam fee
+        uint64 submissionDeadline;
+        uint64 winnerSelectedAt; // informational, 0 until payout
         uint32 submissionCount;
         BountyStatus status;
     }
@@ -55,8 +49,8 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         uint128 feePaid;
         FeeState feeState;
         bool revealed;
-        bytes32 commitHash; // keccak256(hunter, workHash, uri, salt), set at submitWork
-        bytes32 workHash; // integrity reference to the off-chain deliverable; 0 until revealed
+        bytes32 commitHash; // keccak256(hunter, workHash, uri, salt)
+        bytes32 workHash; // 0 until revealed
     }
 
     // ---------------------------------------------------------------------
@@ -66,17 +60,11 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
     uint16 public constant BPS_DENOMINATOR = 10_000;
     uint16 public constant MAX_FEE_BPS = 1_000; // platform fee capped at 10%
     uint8 public constant MAX_WINNERS = 25; // bounds gas on ranking/payout loops
-    // Once a bounty has this many submissions, the issuer can no longer cancel it, or edit its
-    // deadline or prize split — hunters have invested effort against the terms as advertised.
+    // Above this many submissions the issuer can no longer cancel or edit the bounty.
     uint32 public constant EDIT_LOCK_THRESHOLD = 5;
-    // Window after submissionDeadline during which the issuer may still select winners (which
-    // pays them out immediately). Once it elapses without a selection, anyone may escalate the
-    // bounty to the arbiter via escalateStale — the only dispute path in this contract.
+    // Deadline for selectWinners; past this, escalateStale hands the bounty to the arbiter.
     uint64 public constant WINNER_SELECTION_GRACE_PERIOD = 14 days;
-    // Window after submissionDeadline during which hunters must reveal their committed work.
-    // selectWinners can only run after this closes, so every legitimate reveal has had its chance
-    // and the issuer is judging actual work, not blind commitments. Must stay below
-    // WINNER_SELECTION_GRACE_PERIOD so the issuer still has time to review and select afterward.
+    // Window after submissionDeadline for revealWork; selectWinners can't run before it closes.
     uint64 public constant REVEAL_WINDOW = 3 days;
 
     // ---------------------------------------------------------------------
@@ -86,8 +74,7 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
     address public arbiter;
     address public treasury;
     uint16 public platformFeeBps;
-    // Flat ETH fee paid by the issuer at createBounty, forwarded to treasury immediately.
-    // Non-refundable: it is not returned on cancellation or on an arbiter-ordered refund.
+    // Flat ETH fee charged at createBounty, forwarded to treasury immediately. Non-refundable.
     uint256 public bountyCreationFee;
 
     uint256 public bountyCount;
@@ -96,10 +83,8 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
     mapping(address => bool) public allowedTokens;
     mapping(address => uint256[]) private _issuerBountyIds;
 
-    // Ranked prize split in bps, set at creation and immutable thereafter; index 0 == 1st place.
-    mapping(uint256 => uint16[]) private _allocationBps;
-    // Ranked winning submission ids; index 0 == 1st place. Set by selectWinners / arbiter rulings.
-    mapping(uint256 => uint32[]) private _winningSubmissionIds;
+    mapping(uint256 => uint16[]) private _allocationBps; // ranked prize split, immutable once locked in
+    mapping(uint256 => uint32[]) private _winningSubmissionIds; // ranked winners; index 0 == 1st place
     mapping(uint256 => mapping(uint256 => bool)) public isWinningSubmission;
 
     // ---------------------------------------------------------------------
@@ -215,17 +200,10 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
     // Issuer actions
     // ---------------------------------------------------------------------
 
-    /// @notice Create and fund a new bounty with a ranked prize split.
-    /// @param token address(0) for native ETH, otherwise a whitelisted ERC20.
-    /// @param amount reward amount; for ETH bounties, msg.value must equal amount + bountyCreationFee.
-    /// @param allocationBps ranked prize split in basis points, index 0 == 1st place. Must have at
-    ///        least one entry, at most MAX_WINNERS, every entry non-zero, and sum to exactly 10000.
-    ///        e.g. a $1000 pool split 500/350/150 is passed as [5000, 3500, 1500].
-    /// @param submissionFee optional anti-spam fee (in wei) a hunter must pay to submit; 0 disables it.
-    /// @param submissionDeadline unix timestamp after which no new submissions are accepted; must be
-    ///        in the future. The issuer then has WINNER_SELECTION_GRACE_PERIOD after it elapses to
-    ///        call selectWinners before anyone may escalate the bounty to the arbiter as stale.
-    /// @param metadataURI off-chain reference (e.g. IPFS URI) describing the task; not stored on-chain.
+    /// @param allocationBps ranked prize split in bps, index 0 == 1st place; must sum to 10000.
+    /// @param submissionDeadline must be in the future; issuer then has WINNER_SELECTION_GRACE_PERIOD
+    ///        to call selectWinners before the bounty becomes escalatable as stale.
+    /// @param metadataURI off-chain task description reference; not stored on-chain.
     function createBounty(
         address token,
         uint256 amount,
@@ -248,6 +226,7 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
             if (msg.value != fee) revert BadValue();
             received = _pullErc20(token, amount);
         }
+        if (received > type(uint128).max) revert AmountTooLarge();
         if (fee > 0) _send(address(0), treasury, fee);
 
         bountyId = bountyCount++;
@@ -270,7 +249,6 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         );
     }
 
-    /// @notice Top up an existing, still-open bounty's reward pool.
     function addFunds(uint256 bountyId, uint256 amount) external payable whenNotPaused nonReentrant {
         Bounty storage b = _bounty(bountyId);
         if (b.status != BountyStatus.Open) revert WrongStatus(b.status);
@@ -283,14 +261,10 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         emit BountyFunded(bountyId, msg.sender, received);
     }
 
-    /// @notice Rank the winning submissions — this pays them out immediately, in this same
-    ///         transaction, and refunds every other submission's anti-spam fee unless it was
-    ///         flagged as spam beforehand. Must supply exactly as many submission ids as
-    ///         configured prize slots (allocationBps.length), ordered from 1st place to last, and
-    ///         every one of them must have been revealed. Can only be called after REVEAL_WINDOW
-    ///         has closed (so all legitimate reveals are in) and within WINNER_SELECTION_GRACE_PERIOD
-    ///         after submissionDeadline — after that the bounty is stale and only escalateStale +
-    ///         arbiter resolution can move it forward.
+    /// @notice Ranks the winners and pays them out immediately in this same transaction, and
+    ///         refunds every other non-flagged submission's fee. Requires exactly allocationBps.length
+    ///         ids, all revealed, and can only run once REVEAL_WINDOW has closed and before
+    ///         WINNER_SELECTION_GRACE_PERIOD after submissionDeadline elapses.
     function selectWinners(uint256 bountyId, uint256[] calldata rankedSubmissionIds)
         external
         whenNotPaused
@@ -312,10 +286,8 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         _payout(bountyId, b);
     }
 
-    /// @notice Flag a submission as spam before winners are selected: its fee is forfeited into
-    ///         the bounty's ETH bonus, which is split across the eventual winners on top of the
-    ///         reward pool when selectWinners runs. Not possible once winners have been selected
-    ///         — at that point every non-flagged Held fee is refunded automatically instead.
+    /// @notice Flags a submission as spam before winners are selected, forfeiting its fee into
+    ///         ethBonus instead of refunding it. Impossible once selectWinners has run.
     function flagSpam(uint256 bountyId, uint256 submissionId) external whenNotPaused nonReentrant {
         Bounty storage b = _bounty(bountyId);
         if (msg.sender != b.issuer) revert NotIssuer();
@@ -330,11 +302,8 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         emit SubmissionFlaggedSpam(bountyId, submissionId, s.feePaid);
     }
 
-    /// @notice Cancel a still-open bounty and reclaim the full reward pool. Locked out once
-    ///         EDIT_LOCK_THRESHOLD submissions have come in — past that point hunters have
-    ///         invested real effort and the issuer must see the bounty through to a winner
-    ///         selection (or let it run to stale escalation, where only the arbiter, not the
-    ///         issuer, may still order a refund).
+    /// @notice Cancels a still-open bounty and refunds the reward pool. Locked out at
+    ///         EDIT_LOCK_THRESHOLD submissions — past that, only the arbiter may still refund.
     function cancelBounty(uint256 bountyId) external nonReentrant {
         Bounty storage b = _bounty(bountyId);
         if (msg.sender != b.issuer) revert NotIssuer();
@@ -350,8 +319,7 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         emit BountyCancelled(bountyId, refund);
     }
 
-    /// @notice Update the off-chain task description reference. Purely informational — not used
-    ///         in any on-chain logic — so it carries no submission-count lock.
+    /// @notice Updates the off-chain task description reference; no economic effect, no lock.
     function updateMetadata(uint256 bountyId, string calldata newMetadataURI) external {
         Bounty storage b = _bounty(bountyId);
         if (msg.sender != b.issuer) revert NotIssuer();
@@ -360,9 +328,7 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         emit MetadataUpdated(bountyId, newMetadataURI);
     }
 
-    /// @notice Move the submission deadline earlier or later. Locked out once EDIT_LOCK_THRESHOLD
-    ///         submissions have come in, for the same reason cancellation locks out: hunters must
-    ///         be able to trust the terms they submitted against.
+    /// @notice Moves the submission deadline. Locked out at EDIT_LOCK_THRESHOLD submissions.
     function updateDeadline(uint256 bountyId, uint64 newSubmissionDeadline) external {
         Bounty storage b = _bounty(bountyId);
         if (msg.sender != b.issuer) revert NotIssuer();
@@ -375,9 +341,7 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         emit DeadlineUpdated(bountyId, newSubmissionDeadline);
     }
 
-    /// @notice Replace the ranked prize split. Locked out once EDIT_LOCK_THRESHOLD submissions
-    ///         have come in — the number and weight of winner slots is part of what hunters
-    ///         decided to submit against, so it can't move once real effort is on the line.
+    /// @notice Replaces the ranked prize split. Locked out at EDIT_LOCK_THRESHOLD submissions.
     function updateAllocation(uint256 bountyId, uint16[] calldata newAllocationBps) external {
         Bounty storage b = _bounty(bountyId);
         if (msg.sender != b.issuer) revert NotIssuer();
@@ -394,12 +358,8 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
     // Hunter actions
     // ---------------------------------------------------------------------
 
-    /// @notice Commit to a submission for an open bounty, paying the anti-spam fee if one is
-    ///         configured. Only a hash is recorded on-chain — the actual work is hidden until
-    ///         revealWork, so other hunters can't see and copy it before the deadline. Compute
-    ///         commitHash as keccak256(abi.encodePacked(msg.sender, workHash, uri, salt)) off-chain
-    ///         with a random salt only you know, then call revealWork with the same values after
-    ///         submissionDeadline to prove and expose your actual submission.
+    /// @notice Commits to a submission; only commitHash is recorded, hiding the actual work until
+    ///         revealWork. commitHash = keccak256(abi.encodePacked(msg.sender, workHash, uri, salt)).
     function submitWork(uint256 bountyId, bytes32 commitHash)
         external
         payable
@@ -425,10 +385,8 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         emit SubmissionCommitted(bountyId, submissionId, msg.sender, commitHash);
     }
 
-    /// @notice Reveal a previously committed submission, proving it matches the commitHash from
-    ///         submitWork. Only possible after submissionDeadline (so nobody can copy another
-    ///         hunter's work while submissions are still open) and within REVEAL_WINDOW after it.
-    ///         workHash and uri are the same values used to compute the original commitHash.
+    /// @notice Reveals a committed submission. Only possible after submissionDeadline (so nobody
+    ///         can copy another hunter's work while commits are still open) and within REVEAL_WINDOW.
     function revealWork(uint256 bountyId, uint256 submissionId, bytes32 workHash, string calldata uri, bytes32 salt)
         external
     {
@@ -446,9 +404,8 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         emit WorkRevealed(bountyId, submissionId, msg.sender, workHash, uri);
     }
 
-    /// @notice Reclaim a submission's anti-spam fee for a bounty that was cancelled or refunded
-    ///         by the arbiter without ever reaching selectWinners. Not needed for the normal
-    ///         path — selectWinners refunds every non-flagged Held fee automatically.
+    /// @notice Reclaims a fee for a bounty that was cancelled or refunded without reaching
+    ///         selectWinners (which otherwise refunds every non-flagged fee automatically).
     function reclaimSubmissionFee(uint256 bountyId, uint256 submissionId) external nonReentrant {
         Bounty storage b = _bounty(bountyId);
         Submission storage s = _submission(bountyId, submissionId);
@@ -465,13 +422,8 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         emit SubmissionFeeRefunded(bountyId, submissionId, msg.sender, amount);
     }
 
-    /// @notice Permissionlessly escalate a bounty whose issuer missed the post-deadline window to
-    ///         select winners. Moves it to Disputed so the arbiter can step in — off-chain, the
-    ///         protocol is expected to attempt to reach the issuer before ruling. Anyone (a
-    ///         submitter, the issuer, or the protocol itself) may call this once the grace period
-    ///         has elapsed; it does not resolve anything by itself. This is the only dispute path
-    ///         in the contract — there is no way to contest a winner selection the issuer already
-    ///         made, since selecting winners pays them out in the same transaction.
+    /// @notice Escalates a bounty whose issuer missed the selection window to the arbiter.
+    ///         Permissionless; the only dispute path, since selectWinners pays out immediately.
     function escalateStale(uint256 bountyId) external nonReentrant {
         Bounty storage b = _bounty(bountyId);
         if (b.status != BountyStatus.Open) revert WrongStatus(b.status);
@@ -487,14 +439,12 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
     // Arbiter actions
     // ---------------------------------------------------------------------
 
-    /// @notice Resolve a bounty escalated by escalateStale. This ruling is final and executes
-    ///         immediately.
-    /// @param rankedSubmissionIds ranked winners (index 0 = 1st place); may award fewer than the
-    ///        configured number of prize slots if not all ranks had a legitimate submission — the
-    ///        awarded ranks' bps are renormalized to split 100% of the pool. Pass an empty array
-    ///        to refund the full reward pool back to the issuer instead.
+    /// @notice Resolves a stale-escalated bounty; final and immediate. Empty array refunds the
+    ///         issuer; otherwise ranks winners (may award fewer than allocationBps.length slots,
+    ///         renormalizing their bps to still split 100% of the pool).
     function resolveDispute(uint256 bountyId, uint256[] calldata rankedSubmissionIds)
         external
+        whenNotPaused
         onlyArbiter
         nonReentrant
     {
@@ -580,15 +530,12 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         return s.feeState == FeeState.Held && _feeReclaimable(_bounty(bountyId));
     }
 
-    /// @notice True once escalateStale would succeed: the bounty is still Open and the issuer
-    ///         missed the post-deadline window to select winners.
     function isStale(uint256 bountyId) external view returns (bool) {
         Bounty storage b = _bounty(bountyId);
         return b.status == BountyStatus.Open && block.timestamp > b.submissionDeadline + WINNER_SELECTION_GRACE_PERIOD;
     }
 
-    /// @notice All submissions made against a bounty, in submission order (index i == submission
-    ///         id i+1).
+    /// @notice All submissions for a bounty, in order (index i == submission id i+1).
     function getSubmissions(uint256 bountyId) external view returns (Submission[] memory subs) {
         Bounty storage b = _bounty(bountyId);
         uint256 n = b.submissionCount;
@@ -598,8 +545,6 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         }
     }
 
-    /// @notice Submission ids a given hunter has made against a bounty (a hunter may submit more
-    ///         than once; nothing in the contract deduplicates or restricts revisions).
     function getSubmissionIdsByHunter(uint256 bountyId, address hunter) external view returns (uint256[] memory ids) {
         Bounty storage b = _bounty(bountyId);
         uint256 n = b.submissionCount;
@@ -616,10 +561,8 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         }
     }
 
-    /// @notice The recorded ranked winners alongside their hunter addresses and the allocationBps
-    ///         entry backing each rank. Arrays are parallel and share a length, which may be
-    ///         shorter than getAllocationBps(bountyId) if an arbiter truncated the ranking when
-    ///         resolving a stale escalation.
+    /// @notice Ranked winners with their hunter addresses and backing bps. May be shorter than
+    ///         getAllocationBps(bountyId) if an arbiter truncated the ranking.
     function getWinners(uint256 bountyId)
         external
         view
@@ -634,11 +577,7 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         bps = _winnerBps(bountyId, n);
     }
 
-    /// @notice Simulates what selectWinners(bountyId, candidateRankedSubmissionIds) would pay out,
-    ///         without executing it — lets a frontend show the issuer (or hunters) the payout for
-    ///         a hypothetical ranking before it's finalized. Figures reflect the current reward
-    ///         pool and ethBonus (accumulated so far from any flagSpam calls) and could change if
-    ///         addFunds or another flagSpam runs before the real selectWinners call.
+    /// @notice Simulates selectWinners' payout for a hypothetical ranking, without executing it.
     function previewPayout(uint256 bountyId, uint256[] calldata candidateRankedSubmissionIds)
         external
         view
@@ -667,14 +606,11 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         }
     }
 
-    /// @notice All bounty ids created by a given issuer, in creation order.
     function getBountiesByIssuer(address issuer) external view returns (uint256[] memory) {
         return _issuerBountyIds[issuer];
     }
 
-    /// @notice Paginated scan for bounty ids currently in a given status. Scans bounty ids
-    ///         [offset, offset+limit) and returns only the matches, plus the offset to resume
-    ///         from on the next call (== bountyCount once fully scanned).
+    /// @notice Paginated scan for bounty ids in a given status; nextOffset resumes the next call.
     function getBountiesByStatus(BountyStatus status, uint256 offset, uint256 limit)
         external
         view
@@ -727,10 +663,7 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         if (sum != BPS_DENOMINATOR) revert InvalidAllocation();
     }
 
-    /// @dev Replaces the bounty's ranked winner list, clearing membership flags for any
-    ///      previously-recorded winners (relevant when an arbiter overrides a prior ranking).
-    ///      Rejects a submission already flagged as spam — its fee was forfeited on the premise
-    ///      it wouldn't win.
+    /// @dev Replaces the winner list, clearing old membership flags. Rejects a flagged submission.
     function _setWinners(uint256 bountyId, uint256[] calldata rankedSubmissionIds, uint256 submissionCount) internal {
         uint32[] storage existing = _winningSubmissionIds[bountyId];
         for (uint256 i = 0; i < existing.length; i++) {
@@ -750,19 +683,14 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         }
     }
 
-    /// @dev A submission's fee can only still be Held if the bounty never reached a payout (i.e.
-    ///      it was Cancelled, or Disputed awaiting the arbiter) — the normal path refunds every
-    ///      non-flagged Held fee inside _payout, so by the time status is Released none remain.
+    /// @dev A Held fee can only still exist if the bounty never reached payout (Cancelled, or
+    ///      Disputed awaiting the arbiter) — the normal path refunds every non-flagged fee in _payout.
     function _feeReclaimable(Bounty storage b) internal view returns (bool) {
         return b.status == BountyStatus.Cancelled || b.status == BountyStatus.Disputed;
     }
 
-    /// @dev Pays every ranked winner their share of rewardPool (net of the platform fee) plus
-    ///      their share of ethBonus (forfeited spam fees), both split via _splitAmount over the
-    ///      winners' allocationBps entries (renormalized over just the winners actually recorded,
-    ///      so an arbiter's truncated ranking still distributes 100% of the pool). Then refunds
-    ///      every other submission's still-Held anti-spam fee — only a flagSpam call before this
-    ///      point could have kept a submission out of this refund.
+    /// @dev Pays winners their rewardPool + ethBonus shares (renormalized over recorded winners),
+    ///      then refunds every other submission's still-Held fee.
     function _payout(uint256 bountyId, Bounty storage b) internal {
         uint32[] storage winners = _winningSubmissionIds[bountyId];
         uint256 n = winners.length;
@@ -798,12 +726,8 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         emit BountyReleased(bountyId, fee);
     }
 
-    /// @dev Refunds every submission's anti-spam fee that is still Held (i.e. wasn't flagged as
-    ///      spam before payout) — including winning submissions, whose fee is refunded on top of
-    ///      their prize. Unbounded over submissionCount: a bounty that attracts an extremely large
-    ///      number of submissions could make this loop, and therefore selectWinners/resolveDispute,
-    ///      too expensive to fit in a block. Acceptable for typical bounty volumes; a future
-    ///      version could paginate this if that ever becomes a real constraint.
+    /// @dev Unbounded over submissionCount — an extreme submission count could make this too
+    ///      expensive to fit in a block. Acceptable for typical bounty volumes.
     function _refundUnflaggedFees(uint256 bountyId, uint256 submissionCount) internal {
         for (uint256 i = 1; i <= submissionCount; i++) {
             Submission storage s = submissions[bountyId][i];
@@ -817,8 +741,6 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         }
     }
 
-    /// @dev Copies the first `n` entries of a bounty's configured allocationBps into memory —
-    ///      the leading `n` prize slots are the ones an arbiter's truncated ranking awards.
     function _winnerBps(uint256 bountyId, uint256 n) internal view returns (uint16[] memory bps) {
         uint16[] storage allBps = _allocationBps[bountyId];
         bps = new uint16[](n);
@@ -827,9 +749,8 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         }
     }
 
-    /// @dev Splits `total` across `bps` proportionally (renormalized over sum(bps), not assumed
-    ///      to be 10000, so a truncated winner list still receives 100% of `total`). The last
-    ///      entry absorbs integer-division dust so no wei is left stranded in the contract.
+    /// @dev Splits `total` proportionally over `bps`, renormalized over sum(bps) rather than an
+    ///      assumed 10000 so a truncated winner list still gets 100%. Last entry absorbs dust.
     function _splitAmount(uint256 total, uint16[] memory bps) internal pure returns (uint256[] memory shares) {
         uint256 n = bps.length;
         shares = new uint256[](n);
@@ -848,8 +769,7 @@ contract Bounty0x is Ownable2Step, ReentrancyGuard, Pausable {
         shares[n - 1] = total - distributed;
     }
 
-    /// @dev Pulls `amount` of `token` from msg.sender (or validates msg.value for ETH), returning
-    ///      the amount actually received so fee-on-transfer tokens can't desync accounting.
+    /// @dev Returns the actual amount received so fee-on-transfer tokens can't desync accounting.
     function _receive(address token, uint256 amount) internal returns (uint256 received) {
         if (token == address(0)) {
             if (msg.value != amount) revert BadValue();
